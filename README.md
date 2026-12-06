@@ -1,69 +1,45 @@
 # rollops-plugin-flagsmith
 
-A [Rollops](https://github.com/klarlabs-studio/rollops) feature-flag provider
-plugin backed by [Flagsmith](https://flagsmith.com). As a rollout progresses,
-this plugin drives a Flagsmith flag's enabled state and rollout percentage to
-match — so a Flagsmith flag tracks a Rollops canary in lockstep.
+A reviewed feature flag provider for Rollops v1. Rollops starts the plugin as
+a subprocess and uses it to inspect a Flagsmith flag, update exposure during
+a canary or promotion, and restore the reviewed baseline on rollback.
+[Rollops feature flag guide](https://github.com/klarlabs-studio/rollops/blob/main/docs/feature-flags.md)
 
-It is a standalone binary that speaks the Rollops plugin protocol (manifest +
-gRPC, `featureflag` capability). Rollops launches it as a subprocess; it never
-needs to run as a service.
+## Backend requirements
 
-## Install
+This prototype requires a self-hosted Flagsmith server with the experimental
+reviewed publication endpoint and environment feature versioning v2 enabled.
+It supports flags with a single environment default, no scheduled updates or
+overrides, and an environment that allows direct publication. The default's
+string value holds the percentage from `0` to `100`. The application uses
+that value and the enabled state to decide exposure.
+
+The server checks the reviewed revision and records the request receipt in
+the same transaction as the update. A stale revision blocks the update.
+Retrying the same request returns its original receipt.
+
+## Build and configure
 
 ```bash
-go install github.com/klarlabs-studio/rollops-plugin-flagsmith/cmd/rollops-plugin-flagsmith@latest
-# or build from source:
-make build && make checksum   # prints the sha256 to pin
+make build
+make checksum
 ```
 
-Place the binary somewhere the Rollops daemon can read but cannot be tampered
-with (a root-owned dir on a trusted mount — see the Rollops plugin security
-model), and note its sha256.
+Install the binary in a trusted directory and pin its SHA-256 digest in the
+Rollops provider registration. Use positive numeric Flagsmith IDs for both
+`flag` and `environment` in the registration. Use the same IDs in the target's
+`featureFlag.key` and `featureFlag.environment` settings. The registration's
+`environmentId` is the Rollops catalog environment ID.
+[Rollops v1 configuration guide](https://github.com/klarlabs-studio/rollops/blob/main/docs/api-v1.md#reviewed-feature-flags)
 
-## Configure
-
-The plugin reads its Flagsmith credentials from **its own environment** —
-Rollops passes only the flag name, environment, and percentage, never secrets:
-
-| Env var | Meaning |
+| Plugin environment variable | Value |
 |---|---|
-| `FLAGSMITH_API_URL` | Admin API base (default `https://api.flagsmith.com/api/v1`) |
-| `FLAGSMITH_TOKEN` | Flagsmith Admin API token (required) |
-| `FLAGSMITH_PROJECT_ID` | Numeric project id, for feature lookup (required) |
+| `FLAGSMITH_API_URL` | Root URL of the Flagsmith server, such as `https://flags.example.com`. Local testing also supports HTTP on a loopback IP. |
+| `FLAGSMITH_TOKEN` | Flagsmith master API key supplied through the plugin process environment. |
 
-Then reference it from a rollout:
-
-```yaml
-spec:
-  strategy:
-    type: canary
-    steps:
-      - weight: 25
-      - weight: 50
-  featureFlags:
-    plugin: /usr/local/lib/rollops/plugins/rollops-plugin-flagsmith
-    sha256: <paste from `make checksum`>
-    flag: checkout-redesign
-    environment: <your Flagsmith environment API key>
-    when: both
-```
-
-`environment` is the Flagsmith environment's API key. As the canary steps, the
-flag's value is set to the current percentage (`25`, `50`, `100`) and `enabled`
-follows the rollout; on promote it settles at 100%.
-
-## Semantics
-
-Per `ApplyFlag(flag, environment, percentage, disabled)` the plugin:
-
-1. resolves the feature id by name within `FLAGSMITH_PROJECT_ID`;
-2. resolves the environment's feature-state id;
-3. PATCHes it: `enabled = !disabled`, `feature_state_value = percentage`.
-
-Your application reads the flag's value to gate on the current rollout
-percentage. (Flagsmith multivariate split is out of scope for v1; the value
-carries the percentage, which is the simplest provider-correct mapping.)
+Add both variables to `ROLLOPS_PLUGIN_ALLOWED_ENV` and allow the server's
+`host:port` in `ROLLOPS_PLUGIN_ALLOWED_HOSTS`. Keep the API key out of the
+target configuration and provider registration.
 
 ## License
 

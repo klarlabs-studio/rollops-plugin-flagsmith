@@ -1,35 +1,28 @@
 package flagsmith
 
 import (
-	"net/http"
-	"net/http/httptest"
-	"strings"
+	"net/url"
+	"os"
 	"testing"
 
 	"go.klarlabs.de/rollops/pkg/flagconformance"
 	"go.klarlabs.de/rollops/pkg/plugin"
 )
 
-// fakeFlagsmith accepts the lookup + patch sequence ApplyFlag performs.
-func fakeFlagsmith(t *testing.T) *httptest.Server {
-	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/featurestates"):
-			_, _ = w.Write([]byte(`{"results":[{"id":2}]}`))
-		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/features"):
-			_, _ = w.Write([]byte(`{"results":[{"id":1,"name":"checkout"}]}`))
-		default:
-			w.WriteHeader(http.StatusOK)
-		}
-	}))
-	t.Cleanup(srv.Close)
-	return srv
-}
-
-func TestConformance(t *testing.T) {
-	flagconformance.Run(t, func() (plugin.FlagProvider, error) {
-		srv := fakeFlagsmith(t)
-		return Provider{BaseURL: srv.URL, Token: "tok", ProjectID: "1", HTTP: srv.Client()}, nil
-	}, plugin.FlagChange{Flag: "checkout", Environment: "production"})
+func TestLiveConformance(t *testing.T) {
+	if os.Getenv("FLAGSMITH_RUN_LOCAL_CONFORMANCE") != "1" {
+		t.Skip("requires a disposable local Flagsmith server with reviewed publication")
+	}
+	ref := plugin.FlagRef{
+		Flag:        os.Getenv("FLAGSMITH_TEST_FEATURE_ID"),
+		Environment: os.Getenv("FLAGSMITH_TEST_ENVIRONMENT_ID"),
+	}
+	provider := FromEnv()
+	endpoint, err := url.Parse(provider.BaseURL)
+	if err != nil || endpoint.Hostname() != "127.0.0.1" || provider.Token == "" {
+		t.Fatal("live conformance requires a disposable loopback Flagsmith server and a test API key")
+	}
+	flagconformance.RunReviewed(t, func(*testing.T) flagconformance.ReviewedFactory {
+		return func(*testing.T) plugin.ReviewedFlagProvider { return FromEnv() }
+	}, ref)
 }

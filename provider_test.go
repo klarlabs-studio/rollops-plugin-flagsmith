@@ -1,99 +1,102 @@
 package flagsmith
 
 import (
-	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"go.klarlabs.de/rollops/pkg/plugin"
 )
 
-func TestApplyFlag_ResolvesAndPatches(t *testing.T) {
-	var patched struct {
-		path string
-		body map[string]any
-	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Token tok" {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+const digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+func TestReviewedHTTP(t *testing.T) {
+	const endpoint = "/api/__future__/environments/7/features/42/reviewed-publication/"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != endpoint || r.Header.Get("Authorization") != "Api-Key test-key" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		switch {
-		case strings.Contains(r.URL.Path, "/projects/7/features/"):
-			_ = json.NewEncoder(w).Encode(map[string]any{"results": []map[string]any{
-				{"id": 42, "name": "other"}, {"id": 99, "name": "checkout"},
-			}})
-		case strings.Contains(r.URL.Path, "/environments/env-key/featurestates/") && r.Method == http.MethodGet:
-			if r.URL.Query().Get("feature") != "99" {
-				t.Errorf("feature filter = %q, want 99", r.URL.Query().Get("feature"))
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"results": []map[string]any{{"id": 555}}})
-		case strings.Contains(r.URL.Path, "/environments/env-key/featurestates/555/") && r.Method == http.MethodPatch:
-			patched.path = r.URL.Path
-			b, _ := io.ReadAll(r.Body)
-			_ = json.Unmarshal(b, &patched.body)
-			w.WriteHeader(http.StatusOK)
-		default:
-			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
-			http.Error(w, "nope", http.StatusNotFound)
-		}
-	}))
-	defer srv.Close()
-
-	p := Provider{BaseURL: srv.URL, Token: "tok", ProjectID: "7", HTTP: srv.Client()}
-	err := p.ApplyFlag(context.Background(), plugin.FlagChange{Flag: "checkout", Environment: "env-key", Percentage: 25})
-	if err != nil {
-		t.Fatalf("ApplyFlag: %v", err)
-	}
-	if patched.path != "/api/v1/environments/env-key/featurestates/555/" && !strings.HasSuffix(patched.path, "/featurestates/555/") {
-		t.Errorf("patched wrong state: %s", patched.path)
-	}
-	if patched.body["enabled"] != true || patched.body["feature_state_value"] != "25" {
-		t.Errorf("patch body = %+v, want enabled=true value=25", patched.body)
-	}
-}
-
-func TestApplyFlag_DisabledClearsEnabled(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case strings.Contains(r.URL.Path, "/features/"):
-			_ = json.NewEncoder(w).Encode(map[string]any{"results": []map[string]any{{"id": 1, "name": "f"}}})
-		case strings.Contains(r.URL.Path, "/featurestates/") && r.Method == http.MethodGet:
-			_ = json.NewEncoder(w).Encode(map[string]any{"results": []map[string]any{{"id": 2}}})
-		case r.Method == http.MethodPatch:
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"enabled": true, "percentage": 0, "revision": digest,
+			})
+		case http.MethodPost:
 			var body map[string]any
-			b, _ := io.ReadAll(r.Body)
-			_ = json.Unmarshal(b, &body)
-			if body["enabled"] != false {
-				t.Errorf("disabled change must set enabled=false, got %v", body["enabled"])
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil ||
+				body["percentage"] != float64(25) || body["enabled"] != false ||
+				body["expected_revision"] != digest || body["request_key"] != digest {
+				t.Errorf("unexpected update %v, error %v", body, err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
 			}
-			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"enabled": false, "percentage": 25, "revision": digest,
+			})
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
 		}
 	}))
-	defer srv.Close()
-	p := Provider{BaseURL: srv.URL, Token: "tok", ProjectID: "1", HTTP: srv.Client()}
-	if err := p.ApplyFlag(context.Background(), plugin.FlagChange{Flag: "f", Environment: "e", Percentage: 0, Disabled: true}); err != nil {
-		t.Fatal(err)
+	t.Cleanup(server.Close)
+
+	p := Provider{BaseURL: server.URL, Token: "test-key", HTTP: server.Client()}
+	ref := plugin.FlagRef{Flag: "42", Environment: "7"}
+	snapshot, err := p.InspectFlag(t.Context(), ref)
+	if err != nil || snapshot.Revision != digest || snapshot.Value != (plugin.FlagValue{}) {
+		t.Fatalf("inspect got %+v, error %v", snapshot, err)
+	}
+
+	value := plugin.FlagValue{Percentage: 25, Disabled: true}
+	result, err := p.ApplyReviewedFlag(t.Context(), plugin.FlagUpdate{
+		Ref: ref, ExpectedRevision: digest, Key: digest, Desired: value,
+	})
+	if err != nil || result.Validate(value) != nil || result.Snapshot == nil {
+		t.Fatalf("apply got %+v, error %v", result, err)
 	}
 }
 
-func TestApplyFlag_RequiresCreds(t *testing.T) {
-	if err := (Provider{}).ApplyFlag(context.Background(), plugin.FlagChange{Flag: "f"}); err == nil {
-		t.Fatal("missing token/project must error")
-	}
-}
-
-func TestApplyFlag_FeatureNotFound(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"results": []map[string]any{}})
+func TestReviewedApplyConflict(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusConflict)
 	}))
-	defer srv.Close()
-	p := Provider{BaseURL: srv.URL, Token: "t", ProjectID: "1", HTTP: srv.Client()}
-	if err := p.ApplyFlag(context.Background(), plugin.FlagChange{Flag: "ghost", Environment: "e"}); err == nil {
-		t.Fatal("unknown feature must error")
+	t.Cleanup(server.Close)
+	p := Provider{BaseURL: server.URL, Token: "test-key", HTTP: server.Client()}
+	result, err := p.ApplyReviewedFlag(t.Context(), plugin.FlagUpdate{
+		Ref:              plugin.FlagRef{Flag: "42", Environment: "7"},
+		ExpectedRevision: digest, Key: digest,
+	})
+	if err != nil || !result.Conflict || result.Snapshot != nil {
+		t.Fatalf("apply got %+v, error %v", result, err)
+	}
+}
+
+func TestInvalidReferencesAndRedirect(t *testing.T) {
+	destination := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("followed a redirect with a credential")
+	}))
+	t.Cleanup(destination.Close)
+	original := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/__future__/environments/7/features/42/reviewed-publication/" {
+			t.Error("sent a request for an invalid reference")
+		}
+		http.Redirect(w, r, destination.URL, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(original.Close)
+
+	p := Provider{BaseURL: original.URL, Token: "test-key"}
+	for _, ref := range []plugin.FlagRef{
+		{Flag: "checkout", Environment: "7"},
+		{Flag: "42", Environment: "key/7"},
+		{Flag: "042", Environment: "7"},
+		{Flag: "0", Environment: "7"},
+		{Flag: "42", Environment: "+7"},
+		{Flag: "42", Environment: "7"},
+	} {
+		if _, err := p.InspectFlag(t.Context(), ref); err == nil {
+			t.Fatalf("unexpected success for %+v", ref)
+		}
 	}
 }

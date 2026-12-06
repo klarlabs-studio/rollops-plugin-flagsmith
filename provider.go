@@ -1,132 +1,157 @@
-// Package flagsmith is a Rollops feature-flag provider plugin backed by
-// Flagsmith's Admin API. It drives a flag's enabled state and rollout
-// percentage (carried as the flag's remote-config value) to match a rollout's
-// progressive steps, so a Flagsmith flag tracks a Rollops canary in lockstep.
+// Package flagsmith provides reviewed Rollops feature flags through the Flagsmith API.
 package flagsmith
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
+	"time"
 
 	"go.klarlabs.de/rollops/pkg/plugin"
 )
 
-// Provider talks to Flagsmith's Admin API. BaseURL, Token, and ProjectID come
-// from the plugin's environment (see Config); Environment is supplied per call
-// by Rollops as the Flagsmith environment API key.
+const requestTimeout = 15 * time.Second
+
 type Provider struct {
-	BaseURL   string // e.g. https://api.flagsmith.com/api/v1
-	Token     string // Admin API token (Authorization: Token <token>)
-	ProjectID string // numeric Flagsmith project id, for feature lookup
-	HTTP      *http.Client
+	// BaseURL is the root of a Flagsmith server that exposes reviewed publication.
+	BaseURL string
+	Token   string
+	HTTP    *http.Client
 }
 
-func (p Provider) client() *http.Client {
-	if p.HTTP != nil {
-		return p.HTTP
-	}
-	return http.DefaultClient
+var _ plugin.ReviewedFlagProvider = Provider{}
+
+func (p Provider) InspectFlag(ctx context.Context, ref plugin.FlagRef) (plugin.FlagSnapshot, error) {
+	snapshot, _, err := p.request(ctx, http.MethodGet, ref, nil)
+	return snapshot, err
 }
 
-// ApplyFlag sets the flag's enabled state (from !Disabled) and writes the
-// rollout percentage as the flag's value in the given environment. It resolves
-// the feature id by name, then the environment's feature-state id, then PATCHes
-// it — the minimal-lookup automation flow Flagsmith documents.
-func (p Provider) ApplyFlag(ctx context.Context, c plugin.FlagChange) error {
-	if p.Token == "" || p.ProjectID == "" {
-		return fmt.Errorf("flagsmith: FLAGSMITH_TOKEN and FLAGSMITH_PROJECT_ID are required")
-	}
-	featureID, err := p.featureID(ctx, c.Flag)
+func (p Provider) ApplyReviewedFlag(ctx context.Context, update plugin.FlagUpdate) (plugin.FlagUpdateResult, error) {
+	body, err := json.Marshal(publication{
+		ExpectedRevision: update.ExpectedRevision,
+		RequestKey:       update.Key,
+		Enabled:          !update.Desired.Disabled,
+		Percentage:       update.Desired.Percentage,
+	})
 	if err != nil {
-		return err
+		return plugin.FlagUpdateResult{}, err
 	}
-	stateID, err := p.featureStateID(ctx, c.Environment, featureID)
+	snapshot, status, err := p.request(ctx, http.MethodPost, update.Ref, body)
+	if status == http.StatusConflict {
+		return plugin.FlagUpdateResult{Conflict: true}, nil
+	}
 	if err != nil {
-		return err
+		return plugin.FlagUpdateResult{}, err
 	}
-	return p.patchState(ctx, c.Environment, stateID, !c.Disabled, c.Percentage)
-}
-
-type results[T any] struct {
-	Results []T `json:"results"`
-}
-
-type feature struct {
-	ID   int    `json:"id"`
-	Name string `json:"name"`
-}
-
-func (p Provider) featureID(ctx context.Context, flag string) (int, error) {
-	u := fmt.Sprintf("%s/projects/%s/features/?search=%s", p.BaseURL, p.ProjectID, url.QueryEscape(flag))
-	var out results[feature]
-	if err := p.do(ctx, http.MethodGet, u, nil, &out); err != nil {
-		return 0, fmt.Errorf("flagsmith: lookup feature %q: %w", flag, err)
+	result := plugin.FlagUpdateResult{Snapshot: &snapshot}
+	if err := result.Validate(update.Desired); err != nil {
+		return plugin.FlagUpdateResult{}, err
 	}
-	for _, f := range out.Results {
-		if f.Name == flag {
-			return f.ID, nil
-		}
-	}
-	return 0, fmt.Errorf("flagsmith: feature %q not found in project %s", flag, p.ProjectID)
+	return result, nil
 }
 
-type featureState struct {
-	ID int `json:"id"`
+type publication struct {
+	ExpectedRevision string `json:"expected_revision"`
+	RequestKey       string `json:"request_key"`
+	Enabled          bool   `json:"enabled"`
+	Percentage       int    `json:"percentage"`
 }
 
-func (p Provider) featureStateID(ctx context.Context, envKey string, featureID int) (int, error) {
-	u := fmt.Sprintf("%s/environments/%s/featurestates/?feature=%d", p.BaseURL, url.PathEscape(envKey), featureID)
-	var out results[featureState]
-	if err := p.do(ctx, http.MethodGet, u, nil, &out); err != nil {
-		return 0, fmt.Errorf("flagsmith: lookup feature state: %w", err)
-	}
-	if len(out.Results) == 0 {
-		return 0, fmt.Errorf("flagsmith: no feature state for feature %d in environment %q", featureID, envKey)
-	}
-	return out.Results[0].ID, nil
+type observation struct {
+	Revision   string `json:"revision"`
+	Enabled    *bool  `json:"enabled"`
+	Percentage *int   `json:"percentage"`
 }
 
-func (p Provider) patchState(ctx context.Context, envKey string, stateID int, enabled bool, percentage int) error {
-	u := fmt.Sprintf("%s/environments/%s/featurestates/%d/", p.BaseURL, url.PathEscape(envKey), stateID)
-	body := map[string]any{"enabled": enabled, "feature_state_value": strconv.Itoa(percentage)}
-	if err := p.do(ctx, http.MethodPatch, u, body, nil); err != nil {
-		return fmt.Errorf("flagsmith: update feature state: %w", err)
+func (p Provider) request(ctx context.Context, method string, ref plugin.FlagRef, body []byte) (plugin.FlagSnapshot, int, error) {
+	base, err := p.baseURL()
+	if err != nil {
+		return plugin.FlagSnapshot{}, 0, err
 	}
-	return nil
-}
-
-func (p Provider) do(ctx context.Context, method, u string, body, out any) error {
-	var rdr *bytes.Reader
+	if !numericID(ref.Environment) || !numericID(ref.Flag) {
+		return plugin.FlagSnapshot{}, 0, errors.New("flagsmith: environment and feature must be positive numeric IDs")
+	}
+	if p.Token == "" {
+		return plugin.FlagSnapshot{}, 0, errors.New("flagsmith: FLAGSMITH_TOKEN is required")
+	}
+	endpoint := base.JoinPath("api", "__future__", "environments", ref.Environment, "features", ref.Flag, "reviewed-publication/")
+	req, err := http.NewRequestWithContext(ctx, method, endpoint.String(), bytes.NewReader(body))
+	if err != nil {
+		return plugin.FlagSnapshot{}, 0, errors.New("flagsmith: could not build request")
+	}
+	req.Header.Set("Authorization", "Api-Key "+p.Token)
+	req.Header.Set("Accept", "application/json")
 	if body != nil {
-		b, err := json.Marshal(body)
-		if err != nil {
-			return err
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	client := http.Client{Timeout: requestTimeout}
+	if p.HTTP != nil {
+		client = *p.HTTP
+	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return plugin.FlagSnapshot{}, 0, ctx.Err()
 		}
-		rdr = bytes.NewReader(b)
-	} else {
-		rdr = bytes.NewReader(nil)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, u, rdr)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Token "+p.Token)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := p.client().Do(req)
-	if err != nil {
-		return err
+		return plugin.FlagSnapshot{}, 0, errors.New("flagsmith: reviewed publication request failed")
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode >= 300 {
-		return fmt.Errorf("status %d", resp.StatusCode)
+
+	if resp.StatusCode != http.StatusOK {
+		return plugin.FlagSnapshot{}, resp.StatusCode, fmt.Errorf("flagsmith: reviewed publication returned HTTP %d", resp.StatusCode)
 	}
-	if out != nil {
-		return json.NewDecoder(resp.Body).Decode(out)
+	var observed observation
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&observed); err != nil ||
+		observed.Enabled == nil || observed.Percentage == nil {
+		return plugin.FlagSnapshot{}, resp.StatusCode, errors.New("flagsmith: invalid reviewed publication response")
 	}
-	return nil
+	snapshot := plugin.FlagSnapshot{
+		Revision: observed.Revision,
+		Value:    plugin.FlagValue{Percentage: *observed.Percentage, Disabled: !*observed.Enabled},
+	}
+	return snapshot, resp.StatusCode, snapshot.Validate()
+}
+
+func numericID(value string) bool {
+	id, err := strconv.ParseUint(value, 10, 63)
+	return err == nil && id > 0 && strconv.FormatUint(id, 10) == value
+}
+
+func (p Provider) baseURL() (*url.URL, error) {
+	u, err := url.Parse(p.BaseURL)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+		return nil, errors.New("flagsmith: FLAGSMITH_API_URL must be a server URL without credentials, query, or fragment")
+	}
+	if u.Scheme == "https" {
+		return u, nil
+	}
+	if ip := net.ParseIP(u.Hostname()); u.Scheme == "http" && ip != nil && ip.IsLoopback() {
+		return u, nil
+	}
+	return nil, errors.New("flagsmith: FLAGSMITH_API_URL requires HTTPS or a loopback HTTP address")
+}
+
+// NetworkHost returns the configured destination for the plugin safety manifest.
+func (p Provider) NetworkHost() (string, error) {
+	u, err := p.baseURL()
+	if err != nil {
+		return "", err
+	}
+	port := u.Port()
+	if port == "" {
+		port = "443"
+		if u.Scheme == "http" {
+			port = "80"
+		}
+	}
+	return net.JoinHostPort(u.Hostname(), port), nil
 }

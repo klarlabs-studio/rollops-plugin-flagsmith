@@ -1,6 +1,4 @@
-// Command rollops-plugin-flagsmith is a Rollops feature-flag provider plugin
-// backed by Flagsmith. Build it, pin its sha256, and point a rollout's
-// featureFlags.plugin at the binary.
+// Command rollops-plugin-flagsmith serves the reviewed Flagsmith v1 provider.
 package main
 
 import (
@@ -15,15 +13,18 @@ import (
 var version = "dev"
 
 func main() {
+	provider := flagsmith.FromEnv()
+	host, err := provider.NetworkHost()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	safety := plugin.Safety{
-		// The plugin reaches the Flagsmith API; declare it so the host policy
-		// can allow-list egress. Operators set the concrete host via the
-		// FLAGSMITH_API_URL env and their pluginhost policy.
-		NetworkHosts: []string{"api.flagsmith.com:443"},
-		EnvVars:      []string{"FLAGSMITH_API_URL", "FLAGSMITH_TOKEN", "FLAGSMITH_PROJECT_ID"},
+		NetworkHosts: []string{host},
+		EnvVars:      []string{"FLAGSMITH_API_URL", "FLAGSMITH_TOKEN"},
 		RiskClass:    plugin.RiskActive,
 	}
-	if err := plugin.ServeFlagProvider("klarlabs/flagsmith", version, flagsmith.FromEnv(), safety); err != nil {
+	if err := plugin.ServeReviewedFlagProvider("klarlabs/flagsmith", version, provider, safety); err != nil {
 		fmt.Fprintln(os.Stderr, "rollops-plugin-flagsmith:", err)
 		os.Exit(1)
 	}
